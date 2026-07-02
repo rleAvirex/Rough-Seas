@@ -1,0 +1,162 @@
+// FFT-based ocean simulation using Tessendorf method
+// Based on "Simulating Ocean Water" (Tessendorf 2001)
+
+#pragma kernel GenerateWaves
+#pragma kernel FFT_Row
+#pragma kernel FFT_Column
+#pragma kernel ComputeNormals
+
+// Resolution of the grid (must be power of 2)
+int _Resolution;
+int _ResolutionLog2;
+
+// Wind parameters
+float2 _WindDirection;
+float _WindSpeed;
+float _WaveAmplitude;
+
+// Time
+float _Time;
+
+// Random seed for wave initialization
+uint _Seed;
+
+// Output textures
+RWTexture2D<float4> _OceanHeightfield;  // RG: height (R) and choppiness (G)
+RWTexture2D<float4> _OceanNormals;     // Normal map
+
+// Ping-pong buffers for FFT
+RWStructuredBuffer<float2> _BufferIn;
+RWStructuredBuffer<float2> _BufferOut;
+
+// Butterfly lookup for FFT (precomputed)
+StructuredBuffer<uint> _BitReversedIndices;
+StructuredBuffer<float2> _ButterflyWeights;
+
+// Constants
+static const float PI = 3.14159265;
+static const float GRAVITY = 9.81;
+
+// Phillips spectrum for wave amplitude
+float PhillipsSpectrum(uint2 position, float2 windDir)
+{
+    float2 k = position * (2.0 * PI / _Resolution);
+    float kLength = length(k);
+    
+    if (kLength < 0.0001) return 0.0;
+    
+    // Normalize wind direction
+    float2 w = normalize(windDir);
+    float wLength = length(windDir);
+    
+    // Phillips spectrum formula
+    float kDotW = dot(k, w);
+    float kDotW2 = kDotW * kDotW;
+    float k2 = kLength * kLength;
+    float L = wLength * wLength / GRAVITY;
+    
+    // Suppress waves smaller than wind wavelength
+    float suppress = kDotW > 0.0 ? 1.0 : 0.0;
+    
+    // Main spectrum with damping
+    float phillips = suppress * _WaveAmplitude / (k2 * k2) * exp(-1.0 / (k2 * L * L)) * exp(-k2 * 0.0001);
+    
+    return phillips;
+}
+
+// Generate initial heightfield with Phillips spectrum and random phases
+[numthreads(8, 8, 1)]
+void GenerateWaves (uint3 id : SV_DispatchThreadID)
+{
+    uint index = id.x + id.y * _Resolution;
+    
+    // Height-frequency domain (H_tilde)
+    float2 h0_k = 0;
+    float2 h0_minusK = 0;
+    
+    uint2 pos = uint2(id.x, id.y);
+    uint2 negPos = uint2(_Resolution - id.x, _Resolution - id.y);
+    
+    // Skip DC and Nyquist
+    if (any(pos < 1) || all(pos == uint2(_Resolution/2, _Resolution/2)))
+    {
+        _BufferIn[index] = 0;
+        return;
+    }
+    
+    // Generate complex Gaussian noise
+    float noise1 = frac(sin(_Seed + index * 12.9898) * 43758.5453);
+    float noise2 = frac(cos(_Seed + index * 78.233) * 43758.5453);
+    float noise3 = frac(sin(_Seed + index * 113.123) * 43758.5453);
+    float noise4 = frac(cos(_Seed + index * 192.321) * 43758.5453);
+    
+    float2 random1 = float2(noise1, noise2) * 2.0 - 1.0;
+    float2 random2 = float2(noise3, noise4) * 2.0 - 1.0;
+    
+    // Amplitude from Phillips spectrum
+    float phillips = PhillipsSpectrum(pos - float2(_Resolution, _Resolution) * 0.5, _WindDirection * _WindSpeed);
+    float sqrtPhillips = sqrt(phillips * 0.5);
+    
+    // h0(k) = random * sqrt(phillips / 2)
+    h0_k = sqrtPhillips * random1;
+    
+    // h0(-k) = conjugate
+    phillips = PhillipsSpectrum(negPos - float2(_Resolution, _Resolution) * 0.5, _WindDirection * _WindSpeed);
+    sqrtPhillips = sqrt(phillips * 0.5);
+    h0_minusK = sqrtPhillips * random2;
+    
+    // Store for FFT: combine h0(k) and h0(-k) * exp(i*k·v*t)
+    float kDotV = (pos.x - _Resolution * 0.5) * _WindSpeed * 0.1;
+    float2 expTerm = float2(cos(kDotV * _Time), sin(kDotV * _Time));
+    
+    // Combined: h0(k) + h0*(-k) * exp(i*omega*t)
+    _BufferIn[index] = h0_k + h0_minusK * expTerm;
+}
+
+// Single FFT pass (row or column)
+[numthreads(8, 8, 1)]
+void FFT_Row (uint3 id : SV_DispatchThreadID)
+{
+    uint index = _BitReversedIndices[id.x + id.y * _Resolution];
+    uint stage = id.y;
+    
+    if (stage >= _ResolutionLog2) return;
+    
+    uint butterflyIndex = stage * _Resolution + id.x;
+    float2 w = _ButterflyWeights[butterflyIndex];
+    
+    uint stride = 1u << stage;
+    uint target = index + stride;
+    
+    if (target < _Resolution)
+    {
+        uint source = index;
+        float2 t = float2(_BufferIn[target].x * w.x - _BufferIn[target].y * w.y,
+                         _BufferIn[target].x * w.y + _BufferIn[target].y * w.x);
+        
+        float2 u = _BufferIn[source];
+        _BufferOut[source] = u + t;
+        _BufferOut[target] = u - t;
+    }
+}
+
+[numthreads(8, 8, 1)]
+void FFT_Column (uint3 id : SV_DispatchThread)
+{
+    // Similar to FFT_Row but swaps x/y indexing
+    uint index = _BitReversedIndices[id.y + id.x * _Resolution];
+    uint stage = id.x;
+    
+    if (stage >= _ResolutionLog2) return;
+    
+    uint butterflyIndex = stage * _Resolution + id.y;
+    float2 w = _ButterflyWeights[butterflyIndex];
+    
+    uint stride = 1u << stage;
+    uint target = index + stride;
+    
+    if (target < _Resolution)
+    {
+        uint source = index;
+        float2 t = float2(_BufferIn[target].x * w.x - _BufferIn[target].y * w.y,
+                         _BufferIn[target].x * w.y + _BufferIn[target].
